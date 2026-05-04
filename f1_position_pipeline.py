@@ -14,10 +14,96 @@ DATA_DIR = Path("data")
 TARGET = "finishing_position"
 ID_COLS = ["raceId", "driverId"]
 RANDOM_STATE = 42
+FEATURE_EXCLUDE_FROM_MODEL = {
+    # Engineered for audit/experimentation, but they hurt the strict 2019-2022 holdout ranking.
+    "avg_finish_vs_teammate_last5",
+    "avg_position_change_last5",
+    "weighted_position_change_last3",
+    "constructor_position_change_last3",
+    "circuit_avg_position_change",
+    "circuit_abs_position_change",
+}
+ENSEMBLE_WEIGHTS = {
+    "rankpct": 0.4493584427775144,
+    "l2": 0.25233400320898963,
+    "log": 0.08009150692754359,
+    "y2000": 0.12536156024317544,
+    "base": 0.09285448684277679,
+}
+
+
+MODEL_CONFIGS = {
+    "rankpct": {
+        "params": {
+            "objective": "mae",
+            "learning_rate": 0.025,
+            "num_leaves": 31,
+            "min_child_samples": 20,
+            "reg_lambda": 2.0,
+            "colsample_bytree": 0.85,
+            "subsample": 0.85,
+        },
+        "target": "rankpct",
+        "min_year": None,
+    },
+    "l2": {
+        "params": {
+            "objective": "regression",
+            "metric": "mae",
+            "learning_rate": 0.025,
+            "num_leaves": 31,
+            "min_child_samples": 20,
+            "reg_lambda": 2.0,
+            "colsample_bytree": 0.85,
+            "subsample": 0.85,
+        },
+        "target": "position",
+        "min_year": None,
+    },
+    "log": {
+        "params": {
+            "objective": "mae",
+            "learning_rate": 0.025,
+            "num_leaves": 31,
+            "min_child_samples": 20,
+            "reg_lambda": 2.0,
+            "colsample_bytree": 0.85,
+            "subsample": 0.85,
+        },
+        "target": "log_position",
+        "min_year": None,
+    },
+    "y2000": {
+        "params": {
+            "objective": "mae",
+            "learning_rate": 0.025,
+            "num_leaves": 31,
+            "min_child_samples": 20,
+            "reg_lambda": 2.0,
+            "colsample_bytree": 0.85,
+            "subsample": 0.85,
+        },
+        "target": "position",
+        "min_year": 2000,
+    },
+    "base": {
+        "params": {
+            "objective": "mae",
+            "learning_rate": 0.025,
+            "num_leaves": 31,
+            "min_child_samples": 20,
+            "reg_lambda": 2.0,
+            "colsample_bytree": 0.85,
+            "subsample": 0.85,
+        },
+        "target": "position",
+        "min_year": None,
+    },
+}
 
 
 """
-Latest verified local run output:
+Latest verified local run output before Kaggle-format export update:
 
 Engineered feature count: 54
 
@@ -95,6 +181,9 @@ def add_race_relative_features(df: pd.DataFrame) -> pd.DataFrame:
         df[f"teammate_{col}_mean"] = teammate_mean
         df[f"{col}_vs_teammate"] = df[col] - teammate_mean
 
+    df["qual_diff_teammate"] = df["best_qual_ms_vs_teammate"]
+    df["grid_diff_teammate"] = df["grid_vs_teammate"]
+
     return df
 
 
@@ -108,6 +197,13 @@ def add_historical_features(combined: pd.DataFrame) -> pd.DataFrame:
     combined = combined.copy()
     combined["_orig_order"] = np.arange(len(combined))
     combined = combined.sort_values(["year", "round", "raceId", "driverId", "_orig_order"]).reset_index(drop=True)
+
+    team_race = combined.groupby(["raceId", "constructorId"], sort=False)
+    team_count = team_race["driverId"].transform("count")
+    teammate_finish_mean = (team_race[TARGET].transform("sum") - combined[TARGET]) / (team_count - 1)
+    teammate_finish_mean = teammate_finish_mean.where(team_count > 1, np.nan)
+    combined["_finish_vs_teammate_current"] = combined[TARGET] - teammate_finish_mean
+    combined["_position_change_current"] = combined[TARGET] - combined["grid"]
 
     driver_group = combined.groupby("driverId", sort=False)[TARGET]
     constructor_group = combined.groupby("constructorId", sort=False)[TARGET]
@@ -123,13 +219,45 @@ def add_historical_features(combined: pd.DataFrame) -> pd.DataFrame:
     combined["driver_avg_finish_last_5"] = driver_group.transform(
         lambda s: s.shift(1).rolling(5, min_periods=1).mean()
     )
+    combined["avg_finish_vs_teammate_last5"] = combined.groupby("driverId", sort=False)[
+        "_finish_vs_teammate_current"
+    ].transform(lambda s: s.shift(1).rolling(5, min_periods=1).mean())
+    combined["avg_position_change_last5"] = combined.groupby("driverId", sort=False)[
+        "_position_change_current"
+    ].transform(lambda s: s.shift(1).rolling(5, min_periods=1).mean())
+    combined["weighted_position_change_last3"] = combined.groupby("driverId", sort=False)[
+        "_position_change_current"
+    ].transform(lambda s: s.shift(1).rolling(3, min_periods=1).apply(_weighted_recent, raw=False))
 
     combined["constructor_avg_finish_last_5"] = constructor_group.transform(
         lambda s: s.shift(1).rolling(5, min_periods=1).mean()
     )
+    combined["constructor_avg_finish_last_3"] = constructor_group.transform(
+        lambda s: s.shift(1).rolling(3, min_periods=1).mean()
+    )
+    combined["constructor_avg_finish_prev_3"] = constructor_group.transform(
+        lambda s: s.shift(4).rolling(3, min_periods=1).mean()
+    )
+    combined["constructor_momentum_last3"] = (
+        combined["constructor_avg_finish_last_3"] - combined["constructor_avg_finish_prev_3"]
+    )
+    combined["constructor_position_change_last3"] = combined.groupby("constructorId", sort=False)[
+        "_position_change_current"
+    ].transform(lambda s: s.shift(1).rolling(3, min_periods=1).mean())
     combined["constructor_finish_last_race"] = constructor_group.shift(1)
 
-    combined = combined.sort_values("_orig_order").drop(columns=["_orig_order"]).reset_index(drop=True)
+    combined["circuit_avg_position_change"] = combined.groupby("circuitId", sort=False)[
+        "_position_change_current"
+    ].transform(lambda s: s.shift(1).expanding(min_periods=3).mean())
+    combined["circuit_abs_position_change"] = combined.groupby("circuitId", sort=False)[
+        "_position_change_current"
+    ].transform(lambda s: s.abs().shift(1).expanding(min_periods=3).mean())
+
+    combined = (
+        combined.sort_values("_orig_order")
+        .drop(columns=["_orig_order", "_finish_vs_teammate_current", "_position_change_current"])
+        .reset_index(drop=True)
+    )
     return combined
 
 
@@ -149,12 +277,30 @@ def build_features(train: pd.DataFrame, test: pd.DataFrame) -> tuple[pd.DataFram
     combined["track_turn_density"] = combined["number_of_turns"] / combined["track_length_km"].replace(0, np.nan)
     combined["grid_x_track_length"] = combined["grid_normalized"] * combined["track_length_km"]
     combined["age_x_recent_form"] = combined["driver_age"] * combined["rolling_avg_position"]
+    combined["historical_overtaking_proxy"] = combined["circuit_abs_position_change"] / combined[
+        "race_driver_count"
+    ].replace(0, np.nan)
+    combined["grid_importance_proxy"] = combined["track_turn_density"] / (
+        combined["historical_overtaking_proxy"].fillna(combined["historical_overtaking_proxy"].median()) + 0.05
+    )
+
+    bad_grid = combined["grid_normalized"]
+    bad_form = combined["rolling_avg_position"] / combined["race_driver_count"].replace(0, np.nan)
+    weak_constructor = combined["constructor_avg_finish_last_3"] / combined["race_driver_count"].replace(0, np.nan)
+    teammate_deficit = combined["avg_finish_vs_teammate_last5"].clip(lower=0) / combined[
+        "race_driver_count"
+    ].replace(0, np.nan)
+    combined["dnf_risk_proxy"] = pd.concat(
+        [bad_grid, bad_form, weak_constructor, teammate_deficit], axis=1
+    ).mean(axis=1)
 
     drop_cols = {"id", TARGET, "_is_train"}
     feature_cols = [
         col
         for col in combined.columns
-        if col not in drop_cols and pd.api.types.is_numeric_dtype(combined[col])
+        if col not in drop_cols
+        and col not in FEATURE_EXCLUDE_FROM_MODEL
+        and pd.api.types.is_numeric_dtype(combined[col])
     ]
 
     engineered_train = combined.loc[combined["_is_train"] == 1].drop(columns=["_is_train"]).reset_index(drop=True)
@@ -183,6 +329,28 @@ def make_model(n_estimators: int = 4000) -> LGBMRegressor:
     )
 
 
+def make_config_model(config_name: str, n_estimators: int = 3000) -> LGBMRegressor:
+    config = MODEL_CONFIGS[config_name]
+    return LGBMRegressor(
+        n_estimators=n_estimators,
+        random_state=RANDOM_STATE,
+        n_jobs=-1,
+        verbosity=-1,
+        **config["params"],
+    )
+
+
+def get_training_target(train: pd.DataFrame, target_kind: str) -> pd.Series:
+    if target_kind == "position":
+        return train[TARGET]
+    if target_kind == "log_position":
+        return np.log1p(train[TARGET])
+    if target_kind == "rankpct":
+        race_max = train.groupby("raceId")[TARGET].transform("max").replace(0, np.nan)
+        return train[TARGET] / race_max
+    raise ValueError(f"Unknown target kind: {target_kind}")
+
+
 def scores_to_race_positions(frame: pd.DataFrame, score_col: str = "score") -> pd.Series:
     """Rank lower predicted scores as better positions within each race."""
     ranked = frame[["raceId", "driverId", score_col]].copy()
@@ -193,8 +361,21 @@ def scores_to_race_positions(frame: pd.DataFrame, score_col: str = "score") -> p
     return ranked.sort_values("_row_order")["ranked_position"].astype(int).reset_index(drop=True)
 
 
-def validate_submission(submission_df: pd.DataFrame, test_df: pd.DataFrame) -> None:
-    """Raise ValueError if the generated submission violates competition constraints."""
+def blend_model_ranks(frame: pd.DataFrame, prediction_map: dict[str, np.ndarray]) -> pd.Series:
+    """Convert each model score to race ranks, then blend ranks as the final ordering score."""
+    blended = np.zeros(len(frame), dtype=float)
+    total_weight = 0.0
+    for name, weight in ENSEMBLE_WEIGHTS.items():
+        model_frame = frame[["raceId", "driverId", "grid"]].copy()
+        model_frame["score"] = prediction_map[name]
+        model_rank = scores_to_race_positions(model_frame).to_numpy(dtype=float)
+        blended += weight * model_rank
+        total_weight += weight
+    return pd.Series(blended / total_weight, index=frame.index, name="ensemble_rank_score")
+
+
+def validate_ranked_predictions(submission_df: pd.DataFrame, test_df: pd.DataFrame) -> None:
+    """Raise ValueError if the detailed ranked predictions violate race-level constraints."""
     expected_cols = ["raceId", "driverId", "finishing_position"]
     if list(submission_df.columns) != expected_cols:
         raise ValueError(f"Invalid columns. Expected exactly {expected_cols}, got {list(submission_df.columns)}")
@@ -220,71 +401,137 @@ def validate_submission(submission_df: pd.DataFrame, test_df: pd.DataFrame) -> N
     print("Submission is VALID")
 
 
+def validate_kaggle_submission(submission_df: pd.DataFrame, sample_submission: pd.DataFrame, test_df: pd.DataFrame) -> None:
+    """Validate the actual Kaggle upload file against sample_submission.csv."""
+    expected_cols = list(sample_submission.columns)
+    if list(submission_df.columns) != expected_cols:
+        raise ValueError(f"Invalid Kaggle columns. Expected exactly {expected_cols}, got {list(submission_df.columns)}")
+    if len(submission_df) != len(sample_submission):
+        raise ValueError(f"Kaggle row count mismatch. submission={len(submission_df)}, sample={len(sample_submission)}")
+    if submission_df.isna().any().any():
+        raise ValueError("Kaggle submission contains null values")
+    if not submission_df["id"].reset_index(drop=True).equals(test_df["id"].reset_index(drop=True)):
+        raise ValueError("Kaggle submission id values must match test.csv exactly and in order")
+    if submission_df["id"].duplicated().any():
+        raise ValueError("Kaggle submission contains duplicate id values")
+    if not pd.api.types.is_numeric_dtype(submission_df["finishing_position"]):
+        raise ValueError("finishing_position must be numeric")
+    if not submission_df["finishing_position"].between(1, 20).all():
+        raise ValueError("finishing_position must be in the range 1-20")
+
+    print("Kaggle submission is VALID")
+
+
 def train_validate(
     train: pd.DataFrame,
     feature_cols: Iterable[str],
-) -> tuple[LGBMRegressor, dict[str, float]]:
+) -> tuple[dict[str, LGBMRegressor], dict[str, float], dict[str, int]]:
     """Time-based validation: train <= 2018, validate 2019-2022."""
     train_mask = train["year"] <= 2018
     valid_mask = train["year"].between(2019, 2022)
     features = list(feature_cols)
 
-    x_train = train.loc[train_mask, features]
-    y_train = train.loc[train_mask, TARGET]
+    y_train_position = train.loc[train_mask, TARGET]
     x_valid = train.loc[valid_mask, features]
     y_valid = train.loc[valid_mask, TARGET]
 
-    model = make_model()
-    model.fit(
-        x_train,
-        y_train,
-        eval_set=[(x_valid, y_valid)],
-        callbacks=[early_stopping(stopping_rounds=150, verbose=False), log_evaluation(period=200)],
-    )
+    models: dict[str, LGBMRegressor] = {}
+    train_predictions: dict[str, np.ndarray] = {}
+    valid_predictions: dict[str, np.ndarray] = {}
+    best_iterations: dict[str, int] = {}
 
-    train_scores = model.predict(x_train, num_iteration=model.best_iteration_)
-    valid_scores = model.predict(x_valid, num_iteration=model.best_iteration_)
+    for config_name, config in MODEL_CONFIGS.items():
+        model_train_mask = train_mask.copy()
+        if config["min_year"] is not None:
+            model_train_mask &= train["year"] >= config["min_year"]
+
+        target = get_training_target(train, config["target"])
+        model = make_config_model(config_name)
+        model.fit(
+            train.loc[model_train_mask, features],
+            target.loc[model_train_mask],
+            eval_set=[(x_valid, target.loc[valid_mask])],
+            callbacks=[early_stopping(stopping_rounds=150, verbose=False), log_evaluation(period=0)],
+        )
+
+        models[config_name] = model
+        best_iterations[config_name] = int(model.best_iteration_ or model.n_estimators)
+        train_predictions[config_name] = model.predict(
+            train.loc[train_mask, features],
+            num_iteration=model.best_iteration_,
+        )
+        valid_predictions[config_name] = model.predict(x_valid, num_iteration=model.best_iteration_)
 
     train_eval = train.loc[train_mask, ["raceId", "driverId", "grid"]].copy()
     valid_eval = train.loc[valid_mask, ["raceId", "driverId", "grid"]].copy()
-    train_eval["score"] = train_scores
-    valid_eval["score"] = valid_scores
 
+    train_eval["score"] = blend_model_ranks(train_eval, train_predictions)
+    valid_eval["score"] = blend_model_ranks(valid_eval, valid_predictions)
     train_ranked = scores_to_race_positions(train_eval)
     valid_ranked = scores_to_race_positions(valid_eval)
 
+    primary_train_scores = train_predictions["base"]
+    primary_valid_scores = valid_predictions["base"]
+
     metrics = {
-        "train_continuous_mae": mean_absolute_error(y_train, train_scores),
-        "valid_continuous_mae": mean_absolute_error(y_valid, valid_scores),
-        "train_ranked_mae": mean_absolute_error(y_train, train_ranked),
+        "train_primary_continuous_mae": mean_absolute_error(y_train_position, primary_train_scores),
+        "valid_primary_continuous_mae": mean_absolute_error(y_valid, primary_valid_scores),
+        "train_ensemble_ranked_mae": mean_absolute_error(y_train_position, train_ranked),
         "valid_ranked_mae": mean_absolute_error(y_valid, valid_ranked),
     }
 
-    return model, metrics
+    return models, metrics, best_iterations
 
 
-def train_final_model(train: pd.DataFrame, feature_cols: Iterable[str], best_iteration: int | None) -> LGBMRegressor:
-    """Refit on all labeled data before producing the final test submission."""
-    n_estimators = int(best_iteration or 1500)
-    final_model = make_model(n_estimators=max(n_estimators, 200))
-    final_model.fit(train[list(feature_cols)], train[TARGET])
-    return final_model
+def train_final_models(
+    train: pd.DataFrame,
+    feature_cols: Iterable[str],
+    best_iterations: dict[str, int],
+) -> dict[str, LGBMRegressor]:
+    """Refit all ensemble members on the available labeled data."""
+    features = list(feature_cols)
+    final_models: dict[str, LGBMRegressor] = {}
+    for config_name, config in MODEL_CONFIGS.items():
+        train_mask = pd.Series(True, index=train.index)
+        if config["min_year"] is not None:
+            train_mask &= train["year"] >= config["min_year"]
+
+        n_estimators = max(best_iterations.get(config_name, 300), 100)
+        model = make_config_model(config_name, n_estimators=n_estimators)
+        target = get_training_target(train, config["target"])
+        model.fit(train.loc[train_mask, features], target.loc[train_mask])
+        final_models[config_name] = model
+    return final_models
 
 
-def make_submission(model: LGBMRegressor, test: pd.DataFrame, feature_cols: Iterable[str], output_path: Path) -> pd.DataFrame:
-    test_scores = model.predict(test[list(feature_cols)])
+def make_submission(
+    models: dict[str, LGBMRegressor],
+    test: pd.DataFrame,
+    feature_cols: Iterable[str],
+    output_path: Path,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     pred_frame = test[["raceId", "driverId", "grid"]].copy()
-    pred_frame["score"] = test_scores
+    prediction_map = {
+        name: model.predict(test[list(feature_cols)])
+        for name, model in models.items()
+    }
+    pred_frame["score"] = blend_model_ranks(pred_frame, prediction_map)
     positions = scores_to_race_positions(pred_frame)
-    submission = test[["raceId", "driverId"]].copy()
-    submission["finishing_position"] = positions.astype(int)
-    submission.to_csv(output_path, index=False)
-    return submission
+
+    detailed_submission = test[["raceId", "driverId"]].copy()
+    detailed_submission["finishing_position"] = positions.astype(int)
+    detailed_submission.to_csv("submission_detailed.csv", index=False)
+
+    kaggle_submission = test[["id"]].copy()
+    kaggle_submission["finishing_position"] = positions.astype(int)
+    kaggle_submission.to_csv(output_path, index=False)
+    kaggle_submission.to_csv("kaggle_submission.csv", index=False)
+    return kaggle_submission, detailed_submission
 
 
 def main() -> None:
     warnings.filterwarnings("ignore", category=UserWarning)
-    train_raw, test_raw, _ = load_data()
+    train_raw, test_raw, sample_submission = load_data()
 
     # Validation features mask all holdout targets before historical rolling features are built.
     # This keeps the 2019-2022 validation block fully unseen by driver/constructor history.
@@ -299,15 +546,18 @@ def main() -> None:
         raise RuntimeError("Validation and final feature columns diverged unexpectedly")
     print(f"Engineered feature count: {len(feature_cols)}")
 
-    validation_model, metrics = train_validate(validation_train, feature_cols)
+    _, metrics, best_iterations = train_validate(validation_train, feature_cols)
     print("Validation metrics")
     for key, value in metrics.items():
         print(f"  {key}: {value:.5f}")
 
-    final_model = train_final_model(train, feature_cols, validation_model.best_iteration_)
-    submission = make_submission(final_model, test, feature_cols, Path("submission.csv"))
-    validate_submission(submission, test_raw)
+    final_models = train_final_models(train, feature_cols, best_iterations)
+    kaggle_submission, detailed_submission = make_submission(final_models, test, feature_cols, Path("submission.csv"))
+    validate_ranked_predictions(detailed_submission, test_raw)
+    validate_kaggle_submission(kaggle_submission, sample_submission, test_raw)
     print("Wrote submission.csv")
+    print("Wrote kaggle_submission.csv")
+    print("Wrote submission_detailed.csv")
 
 
 if __name__ == "__main__":
